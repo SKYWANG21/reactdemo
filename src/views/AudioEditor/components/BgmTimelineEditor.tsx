@@ -3,7 +3,7 @@ import React, { useEffect, useRef } from "react";
 
 import { PX_PER_SEC } from "../types";
 import { useBgmTimelineDrag } from "../hooks";
-import { buildTimelineTicks, formatTime, getBgmOffsetRange } from "../utils";
+import { buildTimelineTicks, formatTime } from "../utils";
 
 interface BgmTimelineEditorProps {
   /** BGM blob URL，供 WaveSurfer 渲染波形 */
@@ -21,8 +21,8 @@ interface BgmTimelineEditorProps {
 
 /**
  * BGM 时间轴编辑器：
- * - 标尺按视频时长绘制，左侧预留负偏移区域
- * - 可横向拖动的 WaveSurfer 波形块；负偏移时视频 0 秒对应 BGM 波形内较后位置
+ * - 标尺按视频时长绘制，视频 0 秒基准线位于容器最左侧
+ * - 可横向拖动的 WaveSurfer 波形块；负偏移时左侧超出部分由容器裁剪
  */
 export default function BgmTimelineEditor({
   bgmBlobUrl,
@@ -37,14 +37,10 @@ export default function BgmTimelineEditor({
   const waveformRef = useRef<HTMLDivElement>(null);
   const wavesurferRef = useRef<WaveSurfer | null>(null);
 
-  const offsetRange = getBgmOffsetRange(videoDuration, bgmDuration);
-  /** 时间轴 0 点在容器内的像素偏移（左侧为负偏移预留区） */
-  const originPx = -offsetRange.min * pxPerSec;
   const trackWidthPx = Math.max(videoDuration * pxPerSec, pxPerSec);
-  const totalWidthPx = originPx + trackWidthPx;
-  const bgmBlockLeftPx = originPx + bgmOffset * pxPerSec;
+  const bgmBlockLeftPx = bgmOffset * pxPerSec;
   const bgmBlockWidthPx = Math.max(bgmDuration * pxPerSec, pxPerSec);
-  const playheadLeftPx = originPx + currentTime * pxPerSec;
+  const playheadLeftPx = currentTime * pxPerSec;
   const ticks = buildTimelineTicks(videoDuration);
 
   const dragHandlers = useBgmTimelineDrag({
@@ -98,24 +94,24 @@ export default function BgmTimelineEditor({
         {formatTime(bgmOffset)}）
       </p>
 
-      <div className="w-full overflow-x-auto border border-gray-200 rounded bg-gray-50 p-2">
+      <div className="w-full overflow-hidden border border-gray-200 rounded bg-gray-50 px-4 py-3">
         <div
-          className="relative"
-          style={{ width: totalWidthPx, minHeight: 120 }}
+          className="relative w-full overflow-hidden"
+          style={{ minHeight: 120 }}
         >
-          {/* 视频 0 秒基准线 */}
-          <div
-            className="absolute top-0 bottom-0 w-px bg-gray-400 pointer-events-none z-10"
-            style={{ left: originPx }}
-          />
+          {/* 视频 0 秒基准线（容器最左侧） */}
+          <div className="absolute top-0 bottom-0 left-0 w-px bg-gray-400 pointer-events-none z-10" />
 
           {/* 视频时长标尺 */}
-          <div className="relative h-6 border-b border-gray-300 mb-1">
+          <div
+            className="relative h-6 border-b border-gray-300 mb-1 overflow-hidden"
+            style={{ width: trackWidthPx }}
+          >
             {ticks.map((tick) => (
               <span
                 key={tick}
                 className="absolute text-xs text-gray-500 -translate-x-1/2"
-                style={{ left: originPx + tick * pxPerSec }}
+                style={{ left: tick * pxPerSec }}
               >
                 {formatTime(tick)}
               </span>
