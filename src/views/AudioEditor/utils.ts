@@ -1,3 +1,120 @@
+import type { ExportPayload, VideoClip } from "./types";
+
+/** 供后续 ffmpeg 合并接口使用的参数结构 */
+export function buildExportPayload(
+  videoFiles: File[],
+  bgmFile: File | null,
+  bgmOffset: number,
+  bgmVolume: number,
+  videoVolume: number,
+  clips: Pick<VideoClip, "duration">[],
+): ExportPayload {
+  return {
+    videos: videoFiles,
+    bgm: bgmFile,
+    bgmOffset,
+    bgmVolume,
+    videoVolume,
+    totalDuration: getTotalDuration(clips),
+  };
+}
+
+/**
+ * 从 blob URL 读取视频时长（秒）。
+ */
+export function probeVideoDurationFromUrl(url: string): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const video = document.createElement("video");
+    video.preload = "metadata";
+
+    const cleanup = () => {
+      video.removeEventListener("loadedmetadata", onLoaded);
+      video.removeEventListener("error", onError);
+      video.src = "";
+    };
+
+    const onLoaded = () => {
+      const duration = video.duration;
+      cleanup();
+      resolve(Number.isFinite(duration) && duration > 0 ? duration : 0);
+    };
+
+    const onError = () => {
+      cleanup();
+      reject(new Error("Failed to load video metadata"));
+    };
+
+    video.addEventListener("loadedmetadata", onLoaded);
+    video.addEventListener("error", onError);
+    video.src = url;
+  });
+}
+
+/** 从 File 探测视频时长 */
+export function probeVideoDuration(file: File): Promise<number> {
+  const url = URL.createObjectURL(file);
+  return probeVideoDurationFromUrl(url).finally(() => {
+    URL.revokeObjectURL(url);
+  });
+}
+
+type ClipTiming = Pick<VideoClip, "duration">;
+
+/** 多片段总时长 */
+export function getTotalDuration(clips: ClipTiming[]): number {
+  return clips.reduce(
+    (sum, clip) => sum + (Number.isFinite(clip.duration) ? clip.duration : 0),
+    0,
+  );
+}
+
+/** 片段在全局时间轴上的起始秒数 */
+export function getClipStartTime(clips: ClipTiming[], index: number): number {
+  return clips
+    .slice(0, index)
+    .reduce(
+      (sum, clip) =>
+        sum + (Number.isFinite(clip.duration) ? clip.duration : 0),
+      0,
+    );
+}
+
+/** 全局时间映射到片段索引与片内时间 */
+export function findClipAtTime(
+  clips: ClipTiming[],
+  globalTime: number,
+): { index: number; localTime: number; clipStart: number } {
+  if (clips.length === 0) {
+    return { index: 0, localTime: 0, clipStart: 0 };
+  }
+
+  const total = getTotalDuration(clips);
+  const clamped = Math.max(0, Math.min(globalTime, Math.max(0, total - 0.001)));
+
+  let clipStart = 0;
+  for (let i = 0; i < clips.length; i++) {
+    const duration = clips[i].duration;
+    if (duration <= 0) {
+      return { index: i, localTime: 0, clipStart };
+    }
+    if (clamped < clipStart + duration || i === clips.length - 1) {
+      return {
+        index: i,
+        localTime: Math.max(0, clamped - clipStart),
+        clipStart,
+      };
+    }
+    clipStart += duration;
+  }
+
+  const lastIndex = clips.length - 1;
+  return {
+    index: lastIndex,
+    localTime: clips[lastIndex].duration,
+    clipStart: getClipStartTime(clips, lastIndex),
+  };
+}
+
 /**
  * 将秒数格式化为 m:ss，负值带负号（用于 BGM 负偏移显示）。
  */

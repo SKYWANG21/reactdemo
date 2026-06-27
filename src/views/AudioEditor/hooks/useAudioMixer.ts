@@ -1,15 +1,22 @@
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+} from "react";
+
 import type { UseAudioMixerOptions, UseAudioMixerReturn } from "../types";
+import { findClipAtTime, getClipStartTime, getTotalDuration } from "../utils";
 
 /**
  * 前端混音器：
+ * - 多视频片段按全局时间轴顺序播放
  * - 视频原声：HTMLVideoElement 原生输出，通过 video.volume 调节
  * - BGM：Web Audio AudioBufferSourceNode → bgmGain → destination
- *
- * 视频不走 createMediaElementSource，避免 MediaElement 只能绑定一次及 muted 路由问题。
  */
 export function useAudioMixer({
   videoRef,
-  videoUrl,
+  clips,
   bgmBlobUrl,
   bgmOffset,
   bgmVolume,
@@ -22,13 +29,31 @@ export function useAudioMixer({
   const rafRef = useRef<number | null>(null);
   const bgmStartedRef = useRef(false);
   const isPlayingRef = useRef(false);
+  const activeClipIndexRef = useRef(0);
+  const clipStartRef = useRef(0);
+  const clipsRef = useRef(clips);
 
   const [isPlaying, setIsPlaying] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
-  const [videoDuration, setVideoDuration] = useState(0);
   const [bgmDuration, setBgmDuration] = useState(0);
   const [bgmDecoded, setBgmDecoded] = useState(false);
-  const [videoMetaReady, setVideoMetaReady] = useState(false);
+  const [activeClipIndex, setActiveClipIndex] = useState(0);
+
+  const videoDuration = getTotalDuration(clips);
+  const allClipsReady =
+    clips.length > 0 && clips.every((clip) => clip.duration > 0);
+  const videoMetaReady = allClipsReady;
+  const activeClipUrl = clips[activeClipIndex]?.url ?? null;
+
+  clipsRef.current = clips;
+
+  const getGlobalTime = useCallback(() => {
+    const video = videoRef.current;
+    if (!video) {
+      return clipStartRef.current;
+    }
+    return clipStartRef.current + video.currentTime;
+  }, [videoRef]);
 
   const applyVideoVolume = useCallback(() => {
     const video = videoRef.current;
@@ -39,7 +64,6 @@ export function useAudioMixer({
     video.volume = videoVolume;
   }, [videoRef, videoVolume]);
 
-  /** 停止并释放当前 BGM BufferSource */
   const stopBgm = useCallback(() => {
     const source = bgmSourceRef.current;
     if (source) {
@@ -54,7 +78,6 @@ export function useAudioMixer({
     bgmStartedRef.current = false;
   }, []);
 
-  /** 取消 rAF 同步循环 */
   const cancelSyncLoop = useCallback(() => {
     if (rafRef.current !== null) {
       cancelAnimationFrame(rafRef.current);
@@ -62,7 +85,6 @@ export function useAudioMixer({
     }
   }, []);
 
-  /** 懒初始化 BGM 用 AudioContext（须在用户手势后 resume） */
   const ensureBgmContext = useCallback(() => {
     if (!audioContextRef.current) {
       audioContextRef.current = new AudioContext();
@@ -80,9 +102,8 @@ export function useAudioMixer({
     return ctx;
   }, [bgmVolume]);
 
-  /** 从当前视频时刻启动 BGM（elapsed = videoTime - bgmOffset，支持负偏移） */
   const startBgmAt = useCallback(
-    (videoTime: number) => {
+    (globalTime: number) => {
       const ctx = audioContextRef.current;
       const buffer = bgmBufferRef.current;
       const bgmGain = bgmGainRef.current;
@@ -92,7 +113,7 @@ export function useAudioMixer({
 
       stopBgm();
 
-      const elapsed = videoTime - bgmOffset;
+      const elapsed = globalTime - bgmOffset;
       if (elapsed < 0 || elapsed >= buffer.duration) {
         return;
       }
@@ -113,35 +134,72 @@ export function useAudioMixer({
     [bgmOffset, stopBgm],
   );
 
-  /** 是否应在当前视频时刻播放 BGM */
   const shouldPlayBgmAt = useCallback(
-    (videoTime: number) => {
+    (globalTime: number) => {
       const buffer = bgmBufferRef.current;
       if (!buffer) {
         return false;
       }
-      const elapsed = videoTime - bgmOffset;
+      const elapsed = globalTime - bgmOffset;
       return elapsed >= 0 && elapsed < buffer.duration;
     },
     [bgmOffset],
   );
 
-  /** rAF 循环：同步 currentTime，并在跨越 bgmOffset 时触发 BGM 启动 */
+  const waitForVideoMetadata = useCallback((video: HTMLVideoElement) => {
+    if (video.readyState >= HTMLMediaElement.HAVE_METADATA) {
+      return Promise.resolve();
+    }
+
+    return new Promise<void>((resolve) => {
+      const onLoaded = () => {
+        video.removeEventListener("loadedmetadata", onLoaded);
+        resolve();
+      };
+      video.addEventListener("loadedmetadata", onLoaded);
+    });
+  }, []);
+
+  const switchToClip = useCallback(
+    async (index: number, localTime: number) => {
+      const video = videoRef.current;
+      const currentClips = clipsRef.current;
+      const clip = currentClips[index];
+      if (!video || !clip) {
+        return;
+      }
+
+      activeClipIndexRef.current = index;
+      clipStartRef.current = getClipStartTime(currentClips, index);
+      setActiveClipIndex(index);
+
+      if (video.src !== clip.url) {
+        video.src = clip.url;
+        await waitForVideoMetadata(video);
+      }
+
+      video.currentTime = localTime;
+      setCurrentTime(clipStartRef.current + localTime);
+      applyVideoVolume();
+    },
+    [videoRef, waitForVideoMetadata, applyVideoVolume],
+  );
+
   const syncTick = useCallback(() => {
     const video = videoRef.current;
     if (!video || video.paused) {
       return;
     }
 
-    const time = video.currentTime;
-    setCurrentTime(time);
+    const globalTime = clipStartRef.current + video.currentTime;
+    setCurrentTime(globalTime);
 
-    if (!bgmStartedRef.current && shouldPlayBgmAt(time)) {
-      startBgmAt(time);
+    if (!bgmStartedRef.current && shouldPlayBgmAt(globalTime)) {
+      startBgmAt(globalTime);
     }
 
     if (bgmStartedRef.current && bgmBufferRef.current) {
-      const elapsed = time - bgmOffset;
+      const elapsed = globalTime - bgmOffset;
       if (elapsed >= bgmBufferRef.current.duration) {
         stopBgm();
       }
@@ -150,9 +208,54 @@ export function useAudioMixer({
     rafRef.current = requestAnimationFrame(syncTick);
   }, [videoRef, bgmOffset, shouldPlayBgmAt, startBgmAt, stopBgm]);
 
+  const playNextClipOrStop = useCallback(async () => {
+    const currentClips = clipsRef.current;
+    const nextIndex = activeClipIndexRef.current + 1;
+
+    if (nextIndex < currentClips.length) {
+      await switchToClip(nextIndex, 0);
+      const video = videoRef.current;
+      if (!video || !isPlayingRef.current) {
+        return;
+      }
+
+      try {
+        await video.play();
+      } catch {
+        return;
+      }
+
+      const globalTime = getGlobalTime();
+      if (bgmDecoded && shouldPlayBgmAt(globalTime)) {
+        startBgmAt(globalTime);
+      }
+
+      cancelSyncLoop();
+      rafRef.current = requestAnimationFrame(syncTick);
+      return;
+    }
+
+    stopBgm();
+    cancelSyncLoop();
+    isPlayingRef.current = false;
+    setIsPlaying(false);
+    setCurrentTime(videoDuration);
+  }, [
+    videoRef,
+    switchToClip,
+    getGlobalTime,
+    bgmDecoded,
+    shouldPlayBgmAt,
+    startBgmAt,
+    syncTick,
+    stopBgm,
+    cancelSyncLoop,
+    videoDuration,
+  ]);
+
   const play = useCallback(async () => {
     const video = videoRef.current;
-    if (!video || !videoMetaReady) {
+    if (!video || !videoMetaReady || clips.length === 0) {
       return;
     }
 
@@ -163,13 +266,18 @@ export function useAudioMixer({
       await ctx.resume();
     }
 
+    if (getGlobalTime() >= videoDuration && videoDuration > 0) {
+      await switchToClip(0, 0);
+    }
+
     await video.play();
 
     isPlayingRef.current = true;
     setIsPlaying(true);
 
-    if (bgmDecoded && shouldPlayBgmAt(video.currentTime)) {
-      startBgmAt(video.currentTime);
+    const globalTime = getGlobalTime();
+    if (bgmDecoded && shouldPlayBgmAt(globalTime)) {
+      startBgmAt(globalTime);
     }
 
     cancelSyncLoop();
@@ -177,21 +285,24 @@ export function useAudioMixer({
   }, [
     videoRef,
     videoMetaReady,
+    clips.length,
+    videoDuration,
     bgmDecoded,
     applyVideoVolume,
     ensureBgmContext,
+    getGlobalTime,
     shouldPlayBgmAt,
     startBgmAt,
     syncTick,
     cancelSyncLoop,
-    bgmOffset,
+    switchToClip,
   ]);
 
   const pause = useCallback(() => {
     const video = videoRef.current;
     if (video) {
       video.pause();
-      setCurrentTime(video.currentTime);
+      setCurrentTime(clipStartRef.current + video.currentTime);
     }
 
     stopBgm();
@@ -201,16 +312,17 @@ export function useAudioMixer({
   }, [videoRef, stopBgm, cancelSyncLoop]);
 
   const seek = useCallback(
-    (time: number) => {
-      const video = videoRef.current;
-      if (!video) {
+    async (time: number) => {
+      const currentClips = clipsRef.current;
+      if (currentClips.length === 0) {
         return;
       }
 
-      const maxTime = videoDuration || video.duration || 0;
+      const maxTime = videoDuration || getTotalDuration(currentClips);
       const clamped = Math.max(0, Math.min(time, maxTime));
-      video.currentTime = clamped;
-      setCurrentTime(clamped);
+      const { index, localTime } = findClipAtTime(currentClips, clamped);
+
+      await switchToClip(index, localTime);
 
       stopBgm();
       if (isPlayingRef.current && bgmDecoded && shouldPlayBgmAt(clamped)) {
@@ -218,8 +330,8 @@ export function useAudioMixer({
       }
     },
     [
-      videoRef,
       videoDuration,
+      switchToClip,
       bgmDecoded,
       shouldPlayBgmAt,
       stopBgm,
@@ -229,7 +341,7 @@ export function useAudioMixer({
 
   useEffect(() => {
     applyVideoVolume();
-  }, [applyVideoVolume, videoUrl]);
+  }, [applyVideoVolume, activeClipUrl]);
 
   useEffect(() => {
     if (bgmGainRef.current) {
@@ -237,7 +349,6 @@ export function useAudioMixer({
     }
   }, [bgmVolume]);
 
-  // 解码 BGM 为 AudioBuffer
   useEffect(() => {
     if (!bgmBlobUrl) {
       bgmBufferRef.current = null;
@@ -278,45 +389,45 @@ export function useAudioMixer({
     };
   }, [bgmBlobUrl]);
 
-  // 监听视频元数据
   useEffect(() => {
-    const video = videoRef.current;
-    if (!video || !videoUrl) {
-      setVideoDuration(0);
-      setVideoMetaReady(false);
+    if (clips.length === 0) {
+      activeClipIndexRef.current = 0;
+      clipStartRef.current = 0;
+      setActiveClipIndex(0);
+      setCurrentTime(0);
       return;
     }
 
-    const handleLoadedMetadata = () => {
-      setVideoDuration(video.duration);
-      setVideoMetaReady(Number.isFinite(video.duration) && video.duration > 0);
-      applyVideoVolume();
-    };
-
-    video.addEventListener("loadedmetadata", handleLoadedMetadata);
-    if (video.readyState >= HTMLMediaElement.HAVE_METADATA) {
-      handleLoadedMetadata();
-    }
-
-    return () => {
-      video.removeEventListener("loadedmetadata", handleLoadedMetadata);
-    };
-  }, [videoRef, videoUrl, applyVideoVolume]);
-
-  // BGM 偏移变化时重建 BGM 源
-  useEffect(() => {
-    if (!isPlayingRef.current) {
-      return;
-    }
     const video = videoRef.current;
     if (!video) {
       return;
     }
-    stopBgm();
-    if (bgmDecoded && shouldPlayBgmAt(video.currentTime)) {
-      startBgmAt(video.currentTime);
+
+    const activeClip = clips[activeClipIndexRef.current];
+    if (activeClip && video.src === activeClip.url) {
+      clipStartRef.current = getClipStartTime(
+        clips,
+        activeClipIndexRef.current,
+      );
+      return;
     }
-  }, [bgmOffset, videoRef, bgmDecoded, shouldPlayBgmAt, stopBgm, startBgmAt]);
+
+    void switchToClip(
+      Math.min(activeClipIndexRef.current, clips.length - 1),
+      0,
+    );
+  }, [clips, videoRef, switchToClip]);
+
+  useEffect(() => {
+    if (!isPlayingRef.current) {
+      return;
+    }
+    const globalTime = getGlobalTime();
+    stopBgm();
+    if (bgmDecoded && shouldPlayBgmAt(globalTime)) {
+      startBgmAt(globalTime);
+    }
+  }, [bgmOffset, bgmDecoded, getGlobalTime, shouldPlayBgmAt, stopBgm, startBgmAt]);
 
   useEffect(() => {
     const video = videoRef.current;
@@ -325,18 +436,14 @@ export function useAudioMixer({
     }
 
     const handleEnded = () => {
-      stopBgm();
-      cancelSyncLoop();
-      isPlayingRef.current = false;
-      setIsPlaying(false);
-      setCurrentTime(video.duration);
+      void playNextClipOrStop();
     };
 
     video.addEventListener("ended", handleEnded);
     return () => {
       video.removeEventListener("ended", handleEnded);
     };
-  }, [videoRef, videoUrl, stopBgm, cancelSyncLoop]);
+  }, [videoRef, activeClipUrl, playNextClipOrStop]);
 
   useEffect(() => {
     return () => {
@@ -350,9 +457,8 @@ export function useAudioMixer({
     };
   }, [stopBgm, cancelSyncLoop]);
 
-  const isReady = Boolean(
-    videoUrl && bgmBlobUrl && videoMetaReady && bgmDecoded,
-  );
+  const isVideoReady = Boolean(clips.length > 0 && videoMetaReady);
+  const isReady = Boolean(isVideoReady && bgmBlobUrl && bgmDecoded);
 
   return {
     play,
@@ -363,5 +469,8 @@ export function useAudioMixer({
     videoDuration,
     bgmDuration,
     isReady,
+    isVideoReady,
+    activeClipIndex,
+    activeClipUrl,
   };
 }

@@ -13,11 +13,30 @@ export interface MixerConfig {
   videoVolume: number;
 }
 
+/** 单个视频片段（按上传顺序拼接） */
+export interface VideoClip {
+  id: string;
+  file: File;
+  url: string;
+  /** 元数据探测后填入，0 表示加载中 */
+  duration: number;
+}
+
+/** 供后续 ffmpeg 接口使用 */
+export interface ExportPayload {
+  videos: File[];
+  bgm: File | null;
+  bgmOffset: number;
+  bgmVolume: number;
+  videoVolume: number;
+  totalDuration: number;
+}
+
 /** useAudioMixer 入参 */
 export interface UseAudioMixerOptions {
   videoRef: RefObject<HTMLVideoElement | null>;
-  /** 视频 blob URL，用于监听元数据加载 */
-  videoUrl: string | null;
+  /** 按顺序拼接的视频片段 */
+  clips: VideoClip[];
   bgmBlobUrl: string | null;
   bgmOffset: number;
   bgmVolume: number;
@@ -35,6 +54,12 @@ export interface UseAudioMixerReturn {
   bgmDuration: number;
   /** 视频元数据与 BGM 解码均就绪 */
   isReady: boolean;
+  /** 至少一个视频片段时长已就绪，可顺序预览 */
+  isVideoReady: boolean;
+  /** 当前预览播放的片段索引 */
+  activeClipIndex: number;
+  /** 当前片段 blob URL */
+  activeClipUrl: string | null;
 }
 
 /** BGM 时间轴拖动 hook 入参 */
